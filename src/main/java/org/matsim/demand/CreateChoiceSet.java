@@ -36,12 +36,16 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
+import java.util.function.Supplier;
 
 /** One OD trip per person, routed by car, train and airplane using existing injectors. */
 public final class CreateChoiceSet {
 
 	private static final List<String> MODES = List.of(TransportMode.car, TransportMode.train, TransportMode.airplane);
 	private static final Set<String> RAIL = Set.of(TransportMode.train, "longDistanceTrain", "regionalTrain");
+	private static final String LOCAL_PT = "localPublicTransport";
+	// Raptor's per-person parameter callback does not receive the routing request.
+	private static final ScopedValue<Boolean> RAIL_ONLY = ScopedValue.newInstance();
 	private static final double EXCLUDED_TRANSIT_COST = 1e100;
 	private final Scenario scenario, trainScenario, airplaneScenario;
 	private final TripRouter trainRouter, airplaneRouter;
@@ -100,12 +104,21 @@ public final class CreateChoiceSet {
 			Scenario context = flying ? airplaneScenario : trainScenario;
 			List<? extends PlanElement> route = List.of();
 			if (mode.equals(TransportMode.car) || !context.getTransitSchedule().getTransitLines().isEmpty()) {
-				route = router.calcRoute(mode.equals(TransportMode.car) ? TransportMode.car : "longDistancePt",
+				Supplier<List<? extends PlanElement>> search = () -> router.calcRoute(
+						mode.equals(TransportMode.car) ? TransportMode.car : "longDistancePt",
 						origin, destination, departure, person, routingAttributes);
+				route = search.get();
+				if (mode.equals(TransportMode.train) && !matchesMode(route, mode, context)) {
+					// A cheaper bus-only itinerary can hide a previously available direct rail option.
+					route = ScopedValue.where(RAIL_ONLY, true).call(search::get);
+				}
+			}
+			if (!matchesMode(route, mode, context)) {
+				values.addAll(List.of(0, "", ""));
+				continue;
 			}
 
 			double arrival = departure, distance = 0;
-			boolean valid = false;
 			for (PlanElement element : route) {
 				if (element instanceof Activity activity) {
 					if (activity.getEndTime().isDefined()) arrival = Math.max(arrival, activity.getEndTime().seconds());
@@ -115,18 +128,7 @@ public final class CreateChoiceSet {
 					var path = leg.getRoute();
 					arrival = Math.max(arrival, leg.getDepartureTime().orElse(arrival)) + duration;
 					distance += path.getDistance();
-					String legMode = mode(leg, context);
-					if (RAIL.contains(legMode)) legMode = TransportMode.train;
-					if (leg.getRoute() instanceof TransitPassengerRoute && !mode.equals(legMode)) {
-						valid = false;
-						break;
-					}
-					if (mode.equals(legMode)) valid = true;
 				}
-			}
-			if (!valid) {
-				values.addAll(List.of(0, "", ""));
-				continue;
 			}
 
 			var plan = scenario.getPopulation().getFactory().createPlan();
@@ -212,6 +214,19 @@ public final class CreateChoiceSet {
 		return leg.getMode();
 	}
 
+	private static boolean matchesMode(List<? extends PlanElement> route, String mode, Scenario scenario) {
+		boolean mainLeg = false;
+		for (Leg leg : TripStructureUtils.getLegs(route)) {
+			String actual = mode(leg, scenario);
+			if (leg.getRoute() instanceof TransitPassengerRoute) {
+				if (mode.equals(TransportMode.train) && LOCAL_PT.equals(actual)) continue;
+				if (!(RAIL.contains(actual) ? TransportMode.train : actual).equals(mode)) return false;
+				mainLeg = true;
+			} else if (mode.equals(TransportMode.car) && actual.equals(mode)) mainLeg = true;
+		}
+		return mainLeg;
+	}
+
 	public static void main(String[] args) throws IOException {
 		create(RunGermany.prepareScenario(args));
 	}
@@ -233,9 +248,10 @@ public final class CreateChoiceSet {
 	}
 
 	private static Injector injector(Scenario scenario, boolean airplane, OutputDirectoryHierarchy output) {
+		boolean usePtForLocal = !scenario.getConfig().scoring().getModes().containsKey(LOCAL_PT);
 		var blockedModes = scenario.getTransitSchedule().getTransitLines().values().stream()
 				.flatMap(line -> line.getRoutes().values().stream()).map(route -> route.getTransportMode()).distinct()
-				.filter(mode -> airplane ? !mode.equals(TransportMode.airplane) : !RAIL.contains(mode)).toList();
+				.filter(mode -> airplane ? !mode.equals(TransportMode.airplane) : !RAIL.contains(mode) && !LOCAL_PT.equals(mode)).toList();
 		return new org.matsim.core.controler.Injector.InjectorBuilder(scenario).addStandardModules()
 				.addOverridingModule(new AbstractModule() {
 					@Override public void install() {
@@ -250,7 +266,10 @@ public final class CreateChoiceSet {
 							var base = defaults.get();
 							return person -> {
 								var parameters = base.getRaptorParameters(person);
+							if (!airplane && usePtForLocal) parameters.setMarginalUtilityOfTravelTime_utl_s(LOCAL_PT,
+									parameters.getMarginalUtilityOfTravelTime_utl_s(TransportMode.pt));
 								blockedModes.forEach(mode -> parameters.setMarginalUtilityOfTravelTime_utl_s(mode, -EXCLUDED_TRANSIT_COST));
+							if (RAIL_ONLY.isBound()) parameters.setMarginalUtilityOfTravelTime_utl_s(LOCAL_PT, -EXCLUDED_TRANSIT_COST);
 								return parameters;
 							};
 						});
