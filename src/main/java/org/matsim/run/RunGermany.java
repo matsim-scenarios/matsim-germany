@@ -127,6 +127,14 @@ public class RunGermany {
 		String[] typedArgs = Arrays.copyOfRange(args, 1, args.length);
 		Config config = ConfigUtils.loadConfig(inputDir.resolve("germanyConfig.xml").toString());
 
+		configure(config, inputDir);
+		ConfigUtils.applyCommandline(config, typedArgs);
+		var scenario = ScenarioUtils.loadScenario(config);
+		addTransit(scenario, inputDir);
+		return scenario;
+	}
+
+	static void configure(Config config, Path inputDir) {
 		config.controller().setLastIteration(100);
 		config.controller().setOverwriteFileSetting(OverwriteFileSetting.failIfDirectoryExists);
 		config.controller().setOutputDirectory(inputDir.resolve("Output").toString());
@@ -176,6 +184,8 @@ public class RunGermany {
 		stratSetsChangeTripMode.setStrategyName(DefaultStrategy.ChangeTripMode);
 		stratSetsChangeTripMode.setWeight(0.05);
 
+		// ChangeTripMode chooses between car and one shared PT routing mode.
+		// SwissRailRaptor then searches the combined local, rail and flight timetable.
 		String[] changeModes = new String[2];
 		changeModes[0] = TransportMode.car;
 		changeModes[1] = "longDistancePt";
@@ -204,6 +214,9 @@ public class RunGermany {
 		config.transit().setTransitModes(transitModes);
 
 		SwissRailRaptorConfigGroup srrConfig = new SwissRailRaptorConfigGroup();
+		// routeMode is the service in the timetable. passengerMode is the mode written to the passenger leg.
+		// The four one-to-one mappings preserve each service's name for scoring and analysis.
+		// For example, one longDistancePt request can yield walk -> localPublicTransport -> regionalTrain -> walk.
 		srrConfig.setUseModeMappingForPassengers(true);
 
 //		ModeMappingForPassengersParameterSet modeMappingTrain = new ModeMappingForPassengersParameterSet();
@@ -231,6 +244,7 @@ public class RunGermany {
 		modeMappingAirplane.setRouteMode(TransportMode.airplane);
 		srrConfig.addModeMappingForPassengers(modeMappingAirplane);
 
+		// Walking can connect to any stop. Car access and egress are restricted to stops tagged as airports.
 		srrConfig.setUseIntermodalAccessEgress(true);
 
 		IntermodalAccessEgressParameterSet intermodalAccessEgressParameterSetAirportWithCar = new IntermodalAccessEgressParameterSet();
@@ -287,10 +301,12 @@ public class RunGermany {
 
 		config.addModule(srrConfig);
 
+		// Travel utility is specified per hour and the monetary distance rate per metre.
 		ScoringConfigGroup.ModeParams scoreCar = config.scoring().getModes().get(TransportMode.car);
 		scoreCar.setMonetaryDistanceRate(-0.0001);
 		scoreCar.setMarginalUtilityOfTraveling(-6);
 
+		// Each mapped passenger mode gets its own scoring parameters. We copy selected defaults from pt.
 		ScoringConfigGroup.ModeParams scorePt = config.scoring().getModes().get(TransportMode.pt);
 
 //		ModeParams scoreTrain = new ModeParams(TransportMode.train);
@@ -337,9 +353,9 @@ public class RunGermany {
 		scoreAirplane.setMarginalUtilityOfTraveling(-6);
 		scoreAirplane.setMonetaryDistanceRate(-0.0001);
 		config.scoring().addModeParams(scoreAirplane);
+	}
 
-		ConfigUtils.applyCommandline(config, typedArgs);
-		Scenario scenario = ScenarioUtils.loadScenario(config);
+	static void addTransit(Scenario scenario, Path inputDir) {
 
 		Network trainNetwork = NetworkUtils.readNetwork(inputNetworkTrain);
 		Set<String> trainModes = new HashSet<>();
@@ -388,7 +404,6 @@ public class RunGermany {
 		airplaneScenario.getTransitSchedule().getFacilities().values().forEach(stop -> stop.getAttributes().putAttribute("type", "airport"));
 		mergeSchedules(scenario.getTransitSchedule(), airplaneScenario.getTransitSchedule());
 		mergeVehicles(scenario.getTransitVehicles(), airplaneScenario.getTransitVehicles());
-		return scenario;
 	}
 
 	public static void main(String[] args) {

@@ -45,6 +45,8 @@ public final class MyMainModeIdentifier implements AnalysisMainModeIdentifier {
 	private final List<String> modeHierarchy = new ArrayList<>();
 
 	public MyMainModeIdentifier() {
+		// For trip statistics, the last mode in this list that occurs in the trip wins.
+		// A localPublicTransport feeder followed by regionalTrain counts as one regionalTrain trip.
 		modeHierarchy.add(TransportMode.non_network_walk);
 		modeHierarchy.add("undefined");
 		modeHierarchy.add(TransportMode.other);
@@ -58,7 +60,7 @@ public final class MyMainModeIdentifier implements AnalysisMainModeIdentifier {
 		modeHierarchy.add("localPublicTransport");
 		modeHierarchy.add("regionalTrain");
 		modeHierarchy.add("longDistanceTrain");
-//		modeHierarchy.add( TransportMode.train ) ;
+		modeHierarchy.add(TransportMode.train);
 		modeHierarchy.add(TransportMode.airplane);
 
 

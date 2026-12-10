@@ -14,10 +14,13 @@ import org.matsim.api.core.v01.population.*;
 import org.matsim.core.config.Config;
 import org.matsim.core.config.ConfigUtils;
 import org.matsim.core.controler.AbstractModule;
+import org.matsim.core.controler.Controler;
 import org.matsim.core.controler.OutputDirectoryHierarchy;
+import org.matsim.core.controler.listener.StartupListener;
 import org.matsim.core.population.PopulationUtils;
 import org.matsim.core.population.algorithms.XY2Links;
 import org.matsim.core.population.io.StreamingPopulationWriter;
+import org.matsim.core.router.AnalysisMainModeIdentifier;
 import org.matsim.core.router.TripRouter;
 import org.matsim.core.router.DefaultRoutingRequest;
 import org.matsim.core.router.TripStructureUtils;
@@ -36,6 +39,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /** One OD trip per person, routed by car, train and airplane using existing injectors. */
@@ -45,7 +49,8 @@ public final class CreateChoiceSet {
 	private static final Set<String> RAIL = Set.of(TransportMode.train, "longDistanceTrain", "regionalTrain");
 	private static final String LOCAL_PT = "localPublicTransport";
 	// Raptor's per-person parameter callback does not receive the routing request.
-	private static final ScopedValue<Boolean> RAIL_ONLY = ScopedValue.newInstance();
+	private static final ScopedValue<Predicate<String>> ALLOWED_TRANSIT = ScopedValue.newInstance();
+	private static final Predicate<String> TRAIN_WITH_FEEDERS = mode -> RAIL.contains(mode) || LOCAL_PT.equals(mode);
 	private static final double EXCLUDED_TRANSIT_COST = 1e100;
 	private final Scenario scenario, trainScenario, airplaneScenario;
 	private final TripRouter trainRouter, airplaneRouter;
@@ -54,7 +59,7 @@ public final class CreateChoiceSet {
 	CreateChoiceSet(Scenario scenario, Injector train, Injector airplane) {
 		this.scenario = scenario;
 		trainRouter = train.getInstance(TripRouter.class);
-		airplaneRouter = airplane.getInstance(TripRouter.class);
+		airplaneRouter = train == airplane ? trainRouter : airplane.getInstance(TripRouter.class);
 		trainScenario = train.getInstance(Scenario.class);
 		airplaneScenario = airplane.getInstance(Scenario.class);
 	}
@@ -93,7 +98,7 @@ public final class CreateChoiceSet {
 		double departure = trip.getOriginActivity().getEndTime().seconds();
 		var origin = FacilitiesUtils.toFacility(trip.getOriginActivity(), scenario.getActivityFacilities());
 		var destination = FacilitiesUtils.toFacility(trip.getDestinationActivity(), scenario.getActivityFacilities());
-		String observedMode = observedMode(person, trip);
+		String observedMode = observedMode(person, scenario);
 		var routingAttributes = routingAttributes(person);
 		var values = new ArrayList<Object>();
 		boolean eligible = false;
@@ -107,10 +112,12 @@ public final class CreateChoiceSet {
 				Supplier<List<? extends PlanElement>> search = () -> router.calcRoute(
 						mode.equals(TransportMode.car) ? TransportMode.car : "longDistancePt",
 						origin, destination, departure, person, routingAttributes);
-				route = search.get();
+				if (mode.equals(TransportMode.car)) route = search.get();
+				else route = ScopedValue.where(ALLOWED_TRANSIT, flying ? TransportMode.airplane::equals : TRAIN_WITH_FEEDERS)
+						.call(search::get);
 				if (mode.equals(TransportMode.train) && !matchesMode(route, mode, context)) {
 					// A cheaper bus-only itinerary can hide a previously available direct rail option.
-					route = ScopedValue.where(RAIL_ONLY, true).call(search::get);
+					route = ScopedValue.where(ALLOWED_TRANSIT, RAIL::contains).call(search::get);
 				}
 			}
 			if (!matchesMode(route, mode, context)) {
@@ -147,8 +154,7 @@ public final class CreateChoiceSet {
 			values.addAll(List.of(1, arrival - departure, distance));
 		}
 
-		String choiceSource = person.getAttributes().getAttribute("vp.sourceMode") == null
-				? "selected_plan" : "verflechtungsprognose";
+		String choiceSource = sourceMode(person) == null ? "selected_plan" : "verflechtungsprognose";
 		var row = new ArrayList<Object>(List.of(person.getId().toString(), MODES.indexOf(observedMode) + 1,
 				choiceSource, eligible ? 1 : 0, departure, trip.getDestinationActivity().getType()));
 		row.addAll(values);
@@ -191,15 +197,32 @@ public final class CreateChoiceSet {
 		return value == null ? "" : Objects.requireNonNull(attributeConverter.convertToString(value));
 	}
 
-	private String observedMode(Person person, TripStructureUtils.Trip trip) {
-		Object source = person.getAttributes().getAttribute("vp.sourceMode");
+	private static Object sourceMode(Person person) {
+		var attributes = person.getAttributes().getAsMap();
+		return attributes.getOrDefault("vp.sourceMode", attributes.get("source_mode"));
+	}
+
+	private static String observedMode(Person person, Scenario scenario) {
+		Object source = sourceMode(person);
 		if (source != null) return switch (source.toString()) {
 			case "MIV" -> TransportMode.car;
 			case "Bahn" -> TransportMode.train;
 			case "Luft" -> TransportMode.airplane;
 			default -> "";
 		};
-		var modes = TripStructureUtils.getLegs(trip.getTripElements()).stream().map(leg -> mode(leg, scenario)).toList();
+		return mainMode(person.getSelectedPlan().getPlanElements(), scenario);
+	}
+
+	/** Filter before routing so an OESPV traveller with a simulated rail leg stays out of the three-mode sample. */
+	public static void retainModelledTravellers(Scenario scenario) {
+		var population = scenario.getPopulation();
+		population.getPersons().values().stream()
+				.filter(person -> !MODES.contains(observedMode(person, scenario)))
+				.map(Person::getId).toList().forEach(population::removePerson);
+	}
+
+	private static String mainMode(List<? extends PlanElement> elements, Scenario scenario) {
+		var modes = TripStructureUtils.getLegs(elements).stream().map(leg -> mode(leg, scenario)).toList();
 		if (modes.contains(TransportMode.airplane)) return TransportMode.airplane;
 		if (modes.stream().anyMatch(RAIL::contains)) return TransportMode.train;
 		boolean carTrip = modes.contains(TransportMode.car) && modes.stream()
@@ -242,38 +265,64 @@ public final class CreateChoiceSet {
 		var directory = Path.of(config.controller().getOutputDirectory()).resolve("choice-set");
 		var output = new OutputDirectoryHierarchy(directory.toString(), config.controller().getOverwriteFileSetting(),
 				config.controller().getCompressionType());
-		var train = injector(scenario, false, output);
-		var airplane = injector(scenario, true, output);
-		new CreateChoiceSet(scenario, train, airplane).write(directory);
-	}
-
-	private static Injector injector(Scenario scenario, boolean airplane, OutputDirectoryHierarchy output) {
-		boolean usePtForLocal = !scenario.getConfig().scoring().getModes().containsKey(LOCAL_PT);
-		var blockedModes = scenario.getTransitSchedule().getTransitLines().values().stream()
-				.flatMap(line -> line.getRoutes().values().stream()).map(route -> route.getTransportMode()).distinct()
-				.filter(mode -> airplane ? !mode.equals(TransportMode.airplane) : !RAIL.contains(mode) && !LOCAL_PT.equals(mode)).toList();
-		return new org.matsim.core.controler.Injector.InjectorBuilder(scenario).addStandardModules()
+		var injector = new org.matsim.core.controler.Injector.InjectorBuilder(scenario).addStandardModules()
+				.addOverridingModule(routingModule(scenario))
 				.addOverridingModule(new AbstractModule() {
 					@Override public void install() {
 						bind(OutputDirectoryHierarchy.class).toInstance(output);
 						addTravelTimeBinding(TransportMode.car).to(FreeSpeedTravelTime.class);
-						// A fixed finite cost also excludes zero-second segments without 0 * Infinity.
-						bind(RaptorInVehicleCostCalculator.class).toInstance((time, utility, person, vehicle, parameters, iterator) ->
-								utility == -EXCLUDED_TRANSIT_COST ? EXCLUDED_TRANSIT_COST : -time * utility);
-						bind(IndividualRaptorParametersForPerson.class);
-						var defaults = binder().getProvider(IndividualRaptorParametersForPerson.class);
-						bind(RaptorParametersForPerson.class).toProvider(() -> {
-							var base = defaults.get();
-							return person -> {
-								var parameters = base.getRaptorParameters(person);
-							if (!airplane && usePtForLocal) parameters.setMarginalUtilityOfTravelTime_utl_s(LOCAL_PT,
-									parameters.getMarginalUtilityOfTravelTime_utl_s(TransportMode.pt));
-								blockedModes.forEach(mode -> parameters.setMarginalUtilityOfTravelTime_utl_s(mode, -EXCLUDED_TRANSIT_COST));
-							if (RAIL_ONLY.isBound()) parameters.setMarginalUtilityOfTravelTime_utl_s(LOCAL_PT, -EXCLUDED_TRANSIT_COST);
-								return parameters;
-							};
-						});
 					}
 				}).build();
+		new CreateChoiceSet(scenario, injector, injector).write(directory);
+	}
+
+	/** Build the same alternatives directly in the simulation, before MATSim prepares the plans. */
+	public static void installPlans(Controler controller) {
+		var scenario = controller.getScenario();
+		ConfigUtils.addOrGetModule(scenario.getConfig(), SwissRailRaptorConfigGroup.class).setUseRangeQuery(false);
+		controller.addOverridingModule(routingModule(scenario));
+		controller.addControllerListener((StartupListener) event -> {
+			new XY2Links(scenario).run(scenario.getPopulation());
+			var injector = event.getServices().getInjector();
+			var choices = new CreateChoiceSet(scenario, injector, injector);
+			for (Person person : scenario.getPopulation().getPersons().values()) {
+				var alternatives = scenario.getPopulation().getFactory().createPerson(person.getId());
+				choices.computeAlternatives(person, alternatives);
+				if (alternatives.getPlans().isEmpty()) throw new IllegalStateException("No feasible plan for " + person.getId());
+				person.setSelectedPlan(null);
+				person.getPlans().clear();
+				alternatives.getPlans().forEach(person::addPlan);
+				person.setSelectedPlan(alternatives.getSelectedPlan());
+			}
+		});
+	}
+
+	private static AbstractModule routingModule(Scenario scenario) {
+		boolean usePtForLocal = !scenario.getConfig().scoring().getModes().containsKey(LOCAL_PT);
+		var modes = scenario.getTransitSchedule().getTransitLines().values().stream()
+				.flatMap(line -> line.getRoutes().values().stream()).map(route -> route.getTransportMode()).distinct().toList();
+		return new AbstractModule() {
+			@Override public void install() {
+				bind(AnalysisMainModeIdentifier.class).toInstance(elements -> mainMode(elements, scenario));
+				// A fixed finite cost also excludes zero-second segments without 0 * Infinity.
+				bind(RaptorInVehicleCostCalculator.class).toInstance((time, utility, person, vehicle, parameters, iterator) ->
+						utility == -EXCLUDED_TRANSIT_COST ? EXCLUDED_TRANSIT_COST : -time * utility);
+				bind(IndividualRaptorParametersForPerson.class);
+				var defaults = binder().getProvider(IndividualRaptorParametersForPerson.class);
+				bind(RaptorParametersForPerson.class).toProvider(() -> {
+					var base = defaults.get();
+					return person -> {
+						var parameters = base.getRaptorParameters(person);
+						if (usePtForLocal) parameters.setMarginalUtilityOfTravelTime_utl_s(LOCAL_PT,
+								parameters.getMarginalUtilityOfTravelTime_utl_s(TransportMode.pt));
+						if (ALLOWED_TRANSIT.isBound()) {
+							for (String mode : modes) if (!ALLOWED_TRANSIT.get().test(mode))
+								parameters.setMarginalUtilityOfTravelTime_utl_s(mode, -EXCLUDED_TRANSIT_COST);
+						}
+						return parameters;
+					};
+				});
+			}
+		};
 	}
 }

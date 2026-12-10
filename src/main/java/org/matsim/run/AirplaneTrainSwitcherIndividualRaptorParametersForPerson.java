@@ -57,9 +57,9 @@ public class AirplaneTrainSwitcherIndividualRaptorParametersForPerson implements
 			ModeUtilityParameters modeParams = scoringParameters.modeParams.get(mode);
 
 			if (modeParams != null) {
-//				if (mode.equals(TransportMode.airplane) && random.nextBoolean()) {
+				// Each routing request draws independently for flights and long-distance trains.
+				// Each has a 50% chance of a millionfold travel-time penalty during route search only.
 				if ((mode.equals(TransportMode.airplane) || mode.equals("longDistanceTrain")) && random.nextBoolean()) {
-					// our addition: switch off by random usage of airplane
 					raptorParameters.setMarginalUtilityOfTravelTime_utl_s(mode,
 						1000000.0d * (modeParams.marginalUtilityOfTraveling_s - marginalUtilityOfPerforming));
 //					if (mode.equals(TransportMode.airplane)) {

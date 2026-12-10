@@ -19,6 +19,7 @@
 	</parent>
 
 	<properties>
+		<main.class>org.matsim.run.RunGermany</main.class>
 		<!-- Don't modify this, change the parent version instead! -->
 		<matsim.version>${project.parent.version}</matsim.version>
 
@@ -223,7 +224,7 @@
 								<!-- This bit sets the main class for the executable jar as you otherwise would with the assembly plugin -->
 								<transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
 									<manifestEntries>
-										<Main-Class>org.matsim.run.RunGermany</Main-Class>
+										<Main-Class>${main.class}</Main-Class>
 										<Specification-Vendor>org.matsim</Specification-Vendor>
 										<Implementation-Vendor>org.matsim</Implementation-Vendor>
 										<Implementation-Version>${project.version}</Implementation-Version>
